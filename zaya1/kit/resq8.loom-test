@@ -1,0 +1,32 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+check.case public @res_norm_q8 {
+  %t = check.literal value(3) : index
+  %y = check.file.read.npy path("rn_y.npy") : tensor<3x2048xf32>
+  %x = check.file.read.npy path("rn_x.npy") : tensor<3x2048xf32>
+  %ab = check.file.read.npy path("rn_ab.npy") : tensor<2048xf32>
+  %aw = check.file.read.npy path("rn_aw.npy") : tensor<2048xf32>
+  %rb = check.file.read.npy path("rn_rb.npy") : tensor<2048xf32>
+  %rw = check.file.read.npy path("rn_rw.npy") : tensor<2048xf32>
+  %wn = check.file.read.npy path("rn_wn.npy") : tensor<2048xf32>
+  %h_e = check.file.read.npy path("rq_h_e.npy") : tensor<3x2048xf32>
+  %hq_e = check.file.read.npy path("rq_hq_e.npy") : tensor<7680xi8>
+  %h = check.generate.fill value(0.0) : tensor<3x2048xf32>
+  %hq = check.generate.fill value(0) : tensor<7680xi8>
+  kernel.launch @g_zaya_res_norm_q8[%t](%t, %y, %ab, %aw, %x, %rb, %rw, %wn, %h, %hq) : [index](index, tensor<3x2048xf32>, tensor<2048xf32>, tensor<2048xf32>, tensor<3x2048xf32>, tensor<2048xf32>, tensor<2048xf32>, tensor<2048xf32>, tensor<3x2048xf32>, tensor<7680xi8>)
+  check.expect.approximate actual(%h) expected(%h_e) atol(1.0e-4) rtol(1.0e-4) nan(different) : tensor<3x2048xf32>, tensor<3x2048xf32>
+  check.expect.equal actual(%hq) expected(%hq_e) : tensor<7680xi8>
+  check.return
+}

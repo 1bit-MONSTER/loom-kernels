@@ -1,0 +1,32 @@
+{
+ "chat": {
+  "bos": "<s>",
+  "system_prefix": "<|im_start|>system\n",
+  "suffix": "<|im_end|>\n",
+  "user_prefix": "<|im_start|>user\n",
+  "assistant_prefix": "<|im_start|>assistant\n",
+  "default_system": "",
+  "trim_content": false,
+  "thinking": "toggle",
+  "call_format": "none",
+  "tools_after_system": true,
+  "thinking_default": true,
+  "generation_prompt_plain": "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+  "history_think_scope": "after_last_query",
+  "generation_prompt": "<|im_start|>assistant\n<think>\n",
+  "history_think": "nonempty",
+  "tool_item_prefix": "",
+  "terminal": "<|im_end|>",
+  "tools_prefix": "",
+  "tools_suffix": "",
+  "tools_system_separator": "",
+  "tool_turn_prefix": "",
+  "tool_item_suffix": "",
+  "tool_turn_suffix": "",
+  "content_call_separator": "",
+  "call_separator": "",
+  "tools_function_only": "",
+  "think_open": "<think>\n",
+  "think_close": "</think>\n\n"
+ }
+}

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Copyright 2026 bong-water-water-bong
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# engine#3221: drop-in loom-run that runs on strixhalo (gfx1151) under box-hold gpu. Local files named in the args are
+# copied to /data/dev/cl-loom/mla/ (the .loom retargeted to gfx1151); stdout/stderr/rc come back unchanged.
+set -euo pipefail
+R=/data/dev/cl-loom/mla
+LR=/data/dev/cl-loom/hrxloom/hrx_loom-0.2.0.data/scripts/loom-run
+HSA=/opt/rocm-therock/lib/libhsa-runtime64.so.1
+args=(); files=()
+for a in "$@"; do
+  if [[ "$a" == *.loom && -f "$a" ]]; then
+    t=$(mktemp -d); sed 's/amdgpu.target<gfx1201>/amdgpu.target<gfx1151>/' "$a" > "$t/$(basename "$a")"
+    files+=("$t/$(basename "$a")"); args+=("$R/$(basename "$a")")
+  elif [[ "$a" == --kernel-input-buffer=@* ]]; then
+    f=${a#--kernel-input-buffer=@}; files+=("$f"); args+=("--kernel-input-buffer=@$R/$(basename "$f")")
+  else args+=("$a"); fi
+done
+ssh strixhalo "mkdir -p $R" && scp -q "${files[@]}" strixhalo:$R/
+q=$(printf ' %q' "${args[@]}")
+exec ssh strixhalo "BOX_HOLD_WAIT=60 box-hold gpu sudo -n env IREE_HAL_AMDGPU_LIBHSA_PATH=$HSA timeout 600 $LR$q"

@@ -1,0 +1,30 @@
+From 91d88d77d88b342a4e78ad25c59e0ecf5fb33547 Mon Sep 17 00:00:00 2001
+From: bong-water-water-bong <bong-water-water-bong@1bit.gg>
+Date: Sun, 22 Nov 2026 20:32:30 -0400
+Subject: [PATCH 2/2] starter: carry the loader's BOS in the chat block when
+ add_bos_token is set and the template prints none (MiniCPM4)
+
+---
+ skills/loom-port-llm/starter/inspect_gguf.py | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/skills/loom-port-llm/starter/inspect_gguf.py b/skills/loom-port-llm/starter/inspect_gguf.py
+index baefd2ab..e7cd3307 100644
+--- a/skills/loom-port-llm/starter/inspect_gguf.py
++++ b/skills/loom-port-llm/starter/inspect_gguf.py
+@@ -360,6 +360,12 @@ if template:
+         for name, ok, detail in results:
+             print("chat", "OK  " if ok else "SKIP" if ok is None else "FAIL", name, "-", detail)
+         cfg["chat"] = chat
++        if cfg.get("bos_id") is not None and not chat.get("bos") and bos_text:
++            # tokenizer.ggml.add_bos_token: the loader prepends BOS and the template does not print it, so llama.cpp's
++            # prompt starts with it (MiniCPM4-8B: without it the Loom arm answered a different prompt, engine#3321).
++            # The generated programs never read bos_id, so the chat block has to carry it.
++            chat["bos"] = bos_text
++            print(f"chat: bos {bos_text!r} from tokenizer.ggml.add_bos_token (the template does not print it)")
+         if chat["call_format"] == "json" and "<|python_tag|>" in tokens:
+             # Llama 3.1 opens a call with <|python_tag|> (the template never prints it). Kept in the decoded text
+             # (nonspecial) so complete_text stores the turn as generated: the KV row then matches the canonical
+-- 
+2.53.0
+

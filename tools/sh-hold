@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Copyright 2026 bong-water-water-bong
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# cl-loom: run ONE device job on strixhalo under box-hold, capped at the fleet's 45-minute ticket rule.
+#   sh-hold gpu|npu|both SECONDS command...     (SECONDS <= 2700; the job is killed at SECONDS)
+# Longer device work must be split into separate tickets (FLEET-RULES, 22 Nov).
+set -euo pipefail
+dev=${1:?gpu|npu|both}; secs=${2:?seconds}; shift 2
+[[ "$secs" =~ ^[0-9]+$ ]] && (( secs > 0 && secs <= 2700 )) || { echo "sh-hold: $secs s is over the 45-minute ticket cap (2700 s); split the job" >&2; exit 2; }
+q=$(printf ' %q' "$@")
+exec ssh strixhalo "BOX_HOLD_WAIT=${BOX_HOLD_WAIT:-10800} BOX_HOLD_WHO=cl-loom box-hold $dev sudo -n timeout $secs$q"

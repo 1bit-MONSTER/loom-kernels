@@ -1,0 +1,639 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// engine#3322: ZAYA1 CCA attention front for ONE decode token, f32, correctness first. Reference: zaya_oracle.py
+// (cca_qkv), itself checked against our fork on the checkpoint's weights. Shapes: n_qk = 1280 (q 8 x 128 | k 2 x 128),
+// 10 groups of 128, conv taps 2.
+//
+//   zaya_cca_conv_step_f32   out[c] = grp_b[c] + sum_tap sum_i grp[tap][g][o][i] * dw_tap[g*128 + i]   (c = g*128 + o)
+//                            dw_0 = s0*w[.,0] + s1*w[.,1] + b ; dw_1 = s1*w[.,0] + qk*w[.,1] + b
+//                            (state = [s0 | s1], the two previous raw Q|K columns; dw weights [c][tap])
+//   zaya_cca_state_shift_f32 s0 <- s1, s1 <- qk   (its own kernel: no workgroup reads state another one rewrites)
+//   zaya_qk_mix_norm_f32     q[h] = rms(conv_q[h] + 0.5 (q_raw[h] + k_raw[h/4])),
+//                            k[j] = rms(conv_k[j] + 0.5 (mean_g q_raw[4j+g] + k_raw[j])) * k_scale[j]   (eps 1e-24)
+//   zaya_rope_neox_f32       NEOX pairs (i, i + 32) on dims [0, 64) of each 128-wide head, theta 5e6, with the range
+//                            reduction the GLM rope needed for afn trig at large angles (engine#3221)
+// buffer.view offsets are BYTES.
+
+amdgpu.target<gfx1201> @zaya_gfx12_wave32 {subgroup_size = 32}
+
+config.decl @z.nqk : index
+config.decl @z.icg : index
+config.decl @z.heads : index
+config.decl @z.pos : index
+config.decl @z.log_theta : f32
+
+kernel.def target(@zaya_gfx12_wave32) export("zaya_cca_conv_step_f32") @zaya_cca_conv_step_f32(%qk: buffer, %state: buffer, %dw: buffer, %dwb: buffer, %grp: buffer, %grpb: buffer, %out: buffer) {
+  %n = config.get @z.nqk : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%n, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%qk: buffer, %state: buffer, %dw: buffer, %dwb: buffer, %grp: buffer, %grpb: buffer, %out: buffer) where [] {
+  %n = config.get @z.nqk : index
+  %icg = config.get @z.icg : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c0_offset = index.constant 0 : offset
+  %ch = kernel.workgroup.id<x> : index
+  %g = index.div %ch, %icg : index
+  %gbase = index.mul %g, %icg : index
+  %o = index.sub %ch, %gbase : index
+  %n2 = index.mul %n, %c2 : index
+  %qk_v = buffer.view %qk[%c0_offset] : buffer -> view<[%n]xf32>
+  %st_v = buffer.view %state[%c0_offset] : buffer -> view<[%n2]xf32>
+  %dw_v = buffer.view %dw[%c0_offset] : buffer -> view<[%n2]xf32>
+  %dwb_v = buffer.view %dwb[%c0_offset] : buffer -> view<[%n]xf32>
+  %grpb_v = buffer.view %grpb[%c0_offset] : buffer -> view<[%n]xf32>
+  // grp: [2][groups][icg][icg] = 2 * n * icg floats
+  %gw_n0 = index.mul %n, %icg : index
+  %gw_n = index.mul %gw_n0, %c2 : index
+  %grp_v = buffer.view %grp[%c0_offset] : buffer -> view<[%gw_n]xf32>
+  %b0 = view.load %grpb_v[%ch] : view<[%n]xf32> -> f32
+  // row of tap t for this output: ((t * groups + g) * icg + o) * icg = t * n * icg + ch * icg
+  %row0 = index.mul %ch, %icg : index
+  %acc = scf.for %i = [%c0 to %icg step %c1](%a = %b0 : f32) -> (f32) {
+    %c = index.add %gbase, %i : index
+    %s0 = view.load %st_v[%c] : view<[%n2]xf32> -> f32
+    %c_s1 = index.add %n, %c : index
+    %s1 = view.load %st_v[%c_s1] : view<[%n2]xf32> -> f32
+    %x = view.load %qk_v[%c] : view<[%n]xf32> -> f32
+    %wa = index.mul %c, %c2 : index
+    %wb = index.add %wa, %c1 : index
+    %w0 = view.load %dw_v[%wa] : view<[%n2]xf32> -> f32
+    %w1 = view.load %dw_v[%wb] : view<[%n2]xf32> -> f32
+    %bb = view.load %dwb_v[%c] : view<[%n]xf32> -> f32
+    %p0 = scalar.fmaf %s0, %w0, %bb : f32
+    %d0 = scalar.fmaf %s1, %w1, %p0 : f32
+    %p1 = scalar.fmaf %s1, %w0, %bb : f32
+    %d1 = scalar.fmaf %x, %w1, %p1 : f32
+    %i0 = index.add %row0, %i : index
+    %i1 = index.add %i0, %gw_n0 : index
+    %g0 = view.load %grp_v[%i0] : view<[%gw_n]xf32> -> f32
+    %g1 = view.load %grp_v[%i1] : view<[%gw_n]xf32> -> f32
+    %a1 = scalar.fmaf %g0, %d0, %a : f32
+    %a2 = scalar.fmaf %g1, %d1, %a1 : f32
+    scf.yield %a2 : f32
+  }
+  %out_v = buffer.view %out[%c0_offset] : buffer -> view<[%n]xf32>
+  view.store %acc, %out_v[%ch] : f32, view<[%n]xf32>
+  kernel.return
+}
+
+kernel.def target(@zaya_gfx12_wave32) export("zaya_cca_state_shift_f32") @zaya_cca_state_shift_f32(%state: buffer, %qk: buffer) {
+  %n = config.get @z.nqk : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%n, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%state: buffer, %qk: buffer) where [] {
+  %n = config.get @z.nqk : index
+  %c2 = index.constant 2 : index
+  %c0_offset = index.constant 0 : offset
+  %c = kernel.workgroup.id<x> : index
+  %n2 = index.mul %n, %c2 : index
+  %st_v = buffer.view %state[%c0_offset] : buffer -> view<[%n2]xf32>
+  %qk_v = buffer.view %qk[%c0_offset] : buffer -> view<[%n]xf32>
+  %c_s1 = index.add %n, %c : index
+  %s1 = view.load %st_v[%c_s1] : view<[%n2]xf32> -> f32
+  %x = view.load %qk_v[%c] : view<[%n]xf32> -> f32
+  view.store %s1, %st_v[%c] : f32, view<[%n2]xf32>
+  view.store %x, %st_v[%c_s1] : f32, view<[%n2]xf32>
+  kernel.return
+}
+
+// One workgroup per head: heads 0..7 are q heads, 8..9 k heads (z.heads = 10). Serial over the 128 dims, twice.
+kernel.def target(@zaya_gfx12_wave32) export("zaya_qk_mix_norm_f32") @zaya_qk_mix_norm_f32(%qkc: buffer, %qk: buffer, %kscale: buffer, %qkn: buffer) {
+  %h = config.get @z.heads : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%h, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%qkc: buffer, %qk: buffer, %kscale: buffer, %qkn: buffer) where [] {
+  %n = config.get @z.nqk : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c128 = index.constant 128 : index
+  %c0_offset = index.constant 0 : offset
+  %fzero = scalar.constant 0.0 : f32
+  %half = scalar.constant 0.5 : f32
+  %quarter = scalar.constant 0.25 : f32
+  %f128 = scalar.constant 128.0 : f32
+  %eps = scalar.constant 1.0e-24 : f32
+  %fone = scalar.constant 1.0 : f32
+  %head = kernel.workgroup.id<x> : index
+  %qkc_v = buffer.view %qkc[%c0_offset] : buffer -> view<[%n]xf32>
+  %qk_v = buffer.view %qk[%c0_offset] : buffer -> view<[%n]xf32>
+  %ks_v = buffer.view %kscale[%c0_offset] : buffer -> view<[%c2]xf32>
+  %out_v = buffer.view %qkn[%c0_offset] : buffer -> view<[%n]xf32>
+  %is_k = index.cmp uge, %head, %c8 : index
+  %base = index.mul %head, %c128 : index
+  %kvq = index.div %head, %c4 : index                  // q head h -> kv head h / 4
+  %hk = index.max %head, %c8 : index                   // k head j = head - 8, clamped to [0, 1] (0 for q heads)
+  %kj0 = index.sub %hk, %c8 : index
+  %kj1 = index.min %kj0, %c1 : index
+  %kj = index.assume %kj1 [range(%kj1, 0, 1)] : index
+  // the "partner" raw k row for a q head, and the first q head of the group for a k head
+  %kv = scf.select %is_k, %kj, %kvq : index
+  %kraw_row0 = index.add %c8, %kv : index
+  %kraw_base = index.mul %kraw_row0, %c128 : index
+  %qgrp_head = index.mul %kv, %c4 : index
+  %qgrp_base = index.mul %qgrp_head, %c128 : index
+  // pass 1: mixed values (written to out), sum of squares
+  %ss = scf.for %d = [%c0 to %c128 step %c1](%acc = %fzero : f32) -> (f32) {
+    %at = index.add %base, %d : index
+    %conv = view.load %qkc_v[%at] : view<[%n]xf32> -> f32
+    %own = view.load %qk_v[%at] : view<[%n]xf32> -> f32
+    %kat = index.add %kraw_base, %d : index
+    %kraw = view.load %qk_v[%kat] : view<[%n]xf32> -> f32
+    %q0a = index.add %qgrp_base, %d : index
+    %q1a = index.add %q0a, %c128 : index
+    %q2a = index.add %q1a, %c128 : index
+    %q3a = index.add %q2a, %c128 : index
+    %q0 = view.load %qk_v[%q0a] : view<[%n]xf32> -> f32
+    %q1 = view.load %qk_v[%q1a] : view<[%n]xf32> -> f32
+    %q2 = view.load %qk_v[%q2a] : view<[%n]xf32> -> f32
+    %q3 = view.load %qk_v[%q3a] : view<[%n]xf32> -> f32
+    %qs0 = scalar.addf %q0, %q1 : f32
+    %qs1 = scalar.addf %q2, %q3 : f32
+    %qs = scalar.addf %qs0, %qs1 : f32
+    %qmean = scalar.mulf %qs, %quarter : f32
+    // q head: own(q_raw) + k_raw[kv]; k head: mean q of its group + own(k_raw)
+    %other = scf.select %is_k, %qmean, %kraw : f32
+    %pair = scalar.addf %own, %other : f32
+    %mix = scalar.fmaf %pair, %half, %conv : f32
+    view.store %mix, %out_v[%at] : f32, view<[%n]xf32>
+    %acc2 = scalar.fmaf %mix, %mix, %acc : f32
+    scf.yield %acc2 : f32
+  }
+  %mean = scalar.divf %ss, %f128 : f32
+  %stab = scalar.addf %mean, %eps : f32
+  %root = scalar.sqrtf %stab : f32
+  %inv0 = scalar.divf %fone, %root : f32
+  %ks = view.load %ks_v[%kj] : view<[%c2]xf32> -> f32
+  %ksel = scf.select %is_k, %ks, %fone : f32
+  %inv = scalar.mulf %inv0, %ksel : f32
+  // pass 2: scale in place (this workgroup owns these 128 entries; nothing else reads them during the kernel)
+  %done = scf.for %d = [%c0 to %c128 step %c1](%dummy = %fzero : f32) -> (f32) {
+    %at = index.add %base, %d : index
+    %m = view.load %out_v[%at] : view<[%n]xf32> -> f32
+    %y = scalar.mulf %m, %inv : f32
+    view.store %y, %out_v[%at] : f32, view<[%n]xf32>
+    scf.yield %dummy : f32
+  }
+  kernel.return
+}
+
+// NEOX rope on each 128-wide head's dims [0, 64): pair (i, i + 32), i < 32. workgroups(32, heads). In place.
+kernel.def target(@zaya_gfx12_wave32) export("zaya_rope_neox_f32") @zaya_rope_neox_f32(%x: buffer) {
+  %h = config.get @z.heads : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%c32, %h, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%x: buffer) where [] {
+  %n = config.get @z.nqk : index
+  %pos = config.get @z.pos : index
+  %log_theta = config.get @z.log_theta : f32
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %c0_offset = index.constant 0 : offset
+  %i = kernel.workgroup.id<x> : index
+  %hd = kernel.workgroup.id<y> : index
+  %two = scalar.constant 2.0 : f32
+  %f64 = scalar.constant 64.0 : f32
+  %i_i32 = index.cast %i : index to i32
+  %i_f = scalar.uitofp %i_i32 : i32 to f32
+  %i2 = scalar.mulf %i_f, %two : f32
+  %frac = scalar.divf %i2, %f64 : f32                   // 2i / rot
+  %lt = scalar.mulf %frac, %log_theta : f32
+  %neg = scalar.negf %lt : f32
+  %freq = scalar.expf<afn> %neg : f32
+  %pos_i32 = index.cast %pos : index to i32
+  %pos_f = scalar.uitofp %pos_i32 : i32 to f32
+  %angle = scalar.mulf %pos_f, %freq : f32
+  %inv_2pi = scalar.constant 0.15915494309189535 : f32
+  %two_pi_hi = scalar.constant 6.28125 : f32
+  %two_pi_lo = scalar.constant 0.0019353071795864769 : f32
+  %turns = scalar.mulf %angle, %inv_2pi : f32
+  %k_i = scalar.fptosi %turns : f32 to i32
+  %k_f = scalar.sitofp %k_i : i32 to f32
+  %neg_k = scalar.negf %k_f : f32
+  %red_hi = scalar.fmaf %neg_k, %two_pi_hi, %angle : f32
+  %reduced = scalar.fmaf %neg_k, %two_pi_lo, %red_hi : f32
+  %cs = scalar.cosf<afn> %reduced : f32
+  %sn = scalar.sinf<afn> %reduced : f32
+  %xv = buffer.view %x[%c0_offset] : buffer -> view<[%n]xf32>
+  %hb = index.mul %hd, %c128 : index
+  %ia = index.add %hb, %i : index
+  %ib = index.add %ia, %c32 : index
+  %a = view.load %xv[%ia] : view<[%n]xf32> -> f32
+  %b = view.load %xv[%ib] : view<[%n]xf32> -> f32
+  %acs = scalar.mulf %a, %cs : f32
+  %bsn = scalar.mulf %b, %sn : f32
+  %ra = scalar.subf %acs, %bsn : f32
+  %asn = scalar.mulf %a, %sn : f32
+  %bcs = scalar.mulf %b, %cs : f32
+  %rb = scalar.addf %asn, %bcs : f32
+  view.store %ra, %xv[%ia] : f32, view<[%n]xf32>
+  view.store %rb, %xv[%ib] : f32, view<[%n]xf32>
+  kernel.return
+}
+
+// ---- ZAYA router, one token, one serial workgroup (dims are small: H=2048 -> 256 -> 256 -> 256 -> 17) ----
+// r = gate_inp @ x + gate_inp_b + eda * r_prev     -> written to r_out (the next layer's EDA input)
+// z = gelu(ffn_gate @ (rms(r) * ffn_norm) + b1); z = gelu(mlp2 @ z + b2); logits = mlp4 @ z; p = softmax(logits) (17)
+// e = argmax_{j<16}(p[j] + bias[j]) (lowest j on ties); w = p[e]; keep = (p[e] + bias[e]) > (p[16] + bias[16])
+// sel = [e, keep, w] as f32. GELU is ggml's tanh form, written out (scalar.geluf's variant is not documented).
+// Scratch: z1/z2 hold the hidden vectors (256 each), because one workitem cannot keep 256 values in registers here.
+config.decl @z.hidden : index
+config.decl @z.rh : index
+config.decl @z.ne1 : index
+
+kernel.def target(@zaya_gfx12_wave32) export("zaya_router_f32") @zaya_router_f32(%x: buffer, %gi: buffer, %gib: buffer, %eda: buffer, %rprev: buffer, %fnorm: buffer, %g1: buffer, %b1: buffer, %g2: buffer, %b2: buffer, %g4: buffer, %bias: buffer, %rout: buffer, %z1: buffer, %z2: buffer, %probs: buffer, %sel: buffer) {
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%x: buffer, %gi: buffer, %gib: buffer, %eda: buffer, %rprev: buffer, %fnorm: buffer, %g1: buffer, %b1: buffer, %g2: buffer, %b2: buffer, %g4: buffer, %bias: buffer, %rout: buffer, %z1: buffer, %z2: buffer, %probs: buffer, %sel: buffer) where [] {
+  %hd = config.get @z.hidden : index
+  %rh = config.get @z.rh : index
+  %ne1 = config.get @z.ne1 : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c0_offset = index.constant 0 : offset
+  %fzero = scalar.constant 0.0 : f32
+  %fone = scalar.constant 1.0 : f32
+  %fhalf = scalar.constant 0.5 : f32
+  %gk = scalar.constant 0.7978845608028654 : f32
+  %gc = scalar.constant 0.044715 : f32
+  %eps = scalar.constant 1.0e-5 : f32
+  %nbig = scalar.constant -3.0e38 : f32
+  %gin = index.mul %rh, %hd : index
+  %rr = index.mul %rh, %rh : index
+  %r4 = index.mul %ne1, %rh : index
+  %ne = index.sub %ne1, %c1 : index
+  %xv = buffer.view %x[%c0_offset] : buffer -> view<[%hd]xf32>
+  %giv = buffer.view %gi[%c0_offset] : buffer -> view<[%gin]xf32>
+  %gibv = buffer.view %gib[%c0_offset] : buffer -> view<[%rh]xf32>
+  %edav = buffer.view %eda[%c0_offset] : buffer -> view<[%rh]xf32>
+  %rpv = buffer.view %rprev[%c0_offset] : buffer -> view<[%rh]xf32>
+  %fnv = buffer.view %fnorm[%c0_offset] : buffer -> view<[%rh]xf32>
+  %g1v = buffer.view %g1[%c0_offset] : buffer -> view<[%rr]xf32>
+  %b1v = buffer.view %b1[%c0_offset] : buffer -> view<[%rh]xf32>
+  %g2v = buffer.view %g2[%c0_offset] : buffer -> view<[%rr]xf32>
+  %b2v = buffer.view %b2[%c0_offset] : buffer -> view<[%rh]xf32>
+  %g4v = buffer.view %g4[%c0_offset] : buffer -> view<[%r4]xf32>
+  %biv = buffer.view %bias[%c0_offset] : buffer -> view<[%ne1]xf32>
+  %rov = buffer.view %rout[%c0_offset] : buffer -> view<[%rh]xf32>
+  %z1v = buffer.view %z1[%c0_offset] : buffer -> view<[%rh]xf32>
+  %z2v = buffer.view %z2[%c0_offset] : buffer -> view<[%rh]xf32>
+  %pv = buffer.view %probs[%c0_offset] : buffer -> view<[%ne1]xf32>
+  %sv = buffer.view %sel[%c0_offset] : buffer -> view<[%c3]xf32>
+  // 1. r = gate_inp x + b + eda * r_prev ; sum of squares for the norm
+  %ss = scf.for %o = [%c0 to %rh step %c1](%acc = %fzero : f32) -> (f32) {
+    %row = index.mul %o, %hd : index
+    %dot = scf.for %i = [%c0 to %hd step %c1](%a = %fzero : f32) -> (f32) {
+      %at = index.add %row, %i : index
+      %w = view.load %giv[%at] : view<[%gin]xf32> -> f32
+      %xx = view.load %xv[%i] : view<[%hd]xf32> -> f32
+      %a2 = scalar.fmaf %w, %xx, %a : f32
+      scf.yield %a2 : f32
+    }
+    %b = view.load %gibv[%o] : view<[%rh]xf32> -> f32
+    %e = view.load %edav[%o] : view<[%rh]xf32> -> f32
+    %rp = view.load %rpv[%o] : view<[%rh]xf32> -> f32
+    %r0 = scalar.addf %dot, %b : f32
+    %r = scalar.fmaf %e, %rp, %r0 : f32
+    view.store %r, %rov[%o] : f32, view<[%rh]xf32>
+    %acc2 = scalar.fmaf %r, %r, %acc : f32
+    scf.yield %acc2 : f32
+  }
+  %rh_i = index.cast %rh : index to i32
+  %rh_f = scalar.uitofp %rh_i : i32 to f32
+  %mean = scalar.divf %ss, %rh_f : f32
+  %stab = scalar.addf %mean, %eps : f32
+  %root = scalar.sqrtf %stab : f32
+  %inv = scalar.divf %fone, %root : f32
+  // 2. z1 = gelu(ffn_gate (rms(r) * ffn_norm) + b1)
+  %d1 = scf.for %o = [%c0 to %rh step %c1](%dm = %fzero : f32) -> (f32) {
+    %row = index.mul %o, %rh : index
+    %dot = scf.for %i = [%c0 to %rh step %c1](%a = %fzero : f32) -> (f32) {
+      %at = index.add %row, %i : index
+      %w = view.load %g1v[%at] : view<[%rr]xf32> -> f32
+      %r = view.load %rov[%i] : view<[%rh]xf32> -> f32
+      %fn = view.load %fnv[%i] : view<[%rh]xf32> -> f32
+      %rn = scalar.mulf %r, %inv : f32
+      %rnw = scalar.mulf %rn, %fn : f32
+      %a2 = scalar.fmaf %w, %rnw, %a : f32
+      scf.yield %a2 : f32
+    }
+    %b = view.load %b1v[%o] : view<[%rh]xf32> -> f32
+    %u = scalar.addf %dot, %b : f32
+    %u3 = scalar.mulf %u, %u : f32
+    %u3b = scalar.mulf %u3, %u : f32
+    %in0 = scalar.fmaf %gc, %u3b, %u : f32
+    %in = scalar.mulf %in0, %gk : f32
+    %t = scalar.tanhf<afn> %in : f32
+    %t1 = scalar.addf %fone, %t : f32
+    %hu = scalar.mulf %u, %fhalf : f32
+    %gl = scalar.mulf %hu, %t1 : f32
+    view.store %gl, %z1v[%o] : f32, view<[%rh]xf32>
+    scf.yield %dm : f32
+  }
+  // 3. z2 = gelu(mlp2 z1 + b2)
+  %d2 = scf.for %o = [%c0 to %rh step %c1](%dm = %fzero : f32) -> (f32) {
+    %row = index.mul %o, %rh : index
+    %dot = scf.for %i = [%c0 to %rh step %c1](%a = %fzero : f32) -> (f32) {
+      %at = index.add %row, %i : index
+      %w = view.load %g2v[%at] : view<[%rr]xf32> -> f32
+      %zz = view.load %z1v[%i] : view<[%rh]xf32> -> f32
+      %a2 = scalar.fmaf %w, %zz, %a : f32
+      scf.yield %a2 : f32
+    }
+    %b = view.load %b2v[%o] : view<[%rh]xf32> -> f32
+    %u = scalar.addf %dot, %b : f32
+    %u3 = scalar.mulf %u, %u : f32
+    %u3b = scalar.mulf %u3, %u : f32
+    %in0 = scalar.fmaf %gc, %u3b, %u : f32
+    %in = scalar.mulf %in0, %gk : f32
+    %t = scalar.tanhf<afn> %in : f32
+    %t1 = scalar.addf %fone, %t : f32
+    %hu = scalar.mulf %u, %fhalf : f32
+    %gl = scalar.mulf %hu, %t1 : f32
+    view.store %gl, %z2v[%o] : f32, view<[%rh]xf32>
+    scf.yield %dm : f32
+  }
+  // 4. logits -> probs (stored as logits first, then the max, then exp/sum)
+  %mx = scf.for %o = [%c0 to %ne1 step %c1](%m = %nbig : f32) -> (f32) {
+    %row = index.mul %o, %rh : index
+    %dot = scf.for %i = [%c0 to %rh step %c1](%a = %fzero : f32) -> (f32) {
+      %at = index.add %row, %i : index
+      %w = view.load %g4v[%at] : view<[%r4]xf32> -> f32
+      %zz = view.load %z2v[%i] : view<[%rh]xf32> -> f32
+      %a2 = scalar.fmaf %w, %zz, %a : f32
+      scf.yield %a2 : f32
+    }
+    view.store %dot, %pv[%o] : f32, view<[%ne1]xf32>
+    %m2 = scalar.maxnumf %m, %dot : f32
+    scf.yield %m2 : f32
+  }
+  %zs = scf.for %o = [%c0 to %ne1 step %c1](%s = %fzero : f32) -> (f32) {
+    %l = view.load %pv[%o] : view<[%ne1]xf32> -> f32
+    %sh = scalar.subf %l, %mx : f32
+    %ex = scalar.expf<afn> %sh : f32
+    view.store %ex, %pv[%o] : f32, view<[%ne1]xf32>
+    %s2 = scalar.addf %s, %ex : f32
+    scf.yield %s2 : f32
+  }
+  %zinv = scalar.divf %fone, %zs : f32
+  %best_s, %best_e, %best_p = scf.for %o = [%c0 to %ne1 step %c1](%bs = %nbig : f32, %be = %fzero : f32, %bp = %fzero : f32) -> (f32, f32, f32) {
+    %ex = view.load %pv[%o] : view<[%ne1]xf32> -> f32
+    %p = scalar.mulf %ex, %zinv : f32
+    view.store %p, %pv[%o] : f32, view<[%ne1]xf32>
+    %bb = view.load %biv[%o] : view<[%ne1]xf32> -> f32
+    %sc = scalar.addf %p, %bb : f32
+    %real = index.cmp ult, %o, %ne : index
+    %better = scalar.cmpf ogt, %sc, %bs : f32
+    %take = scalar.andi %real, %better : i1
+    %o_i = index.cast %o : index to i32
+    %o_f = scalar.uitofp %o_i : i32 to f32
+    %ns = scf.select %take, %sc, %bs : f32
+    %nb = scf.select %take, %o_f, %be : f32
+    %np = scf.select %take, %p, %bp : f32
+    scf.yield %ns, %nb, %np : f32, f32, f32
+  }
+  // the skip slot's biased score (index ne = 16)
+  %ps = view.load %pv[%ne] : view<[%ne1]xf32> -> f32
+  %bs16 = view.load %biv[%ne] : view<[%ne1]xf32> -> f32
+  %skip = scalar.addf %ps, %bs16 : f32
+  %keep_b = scalar.cmpf ogt, %best_s, %skip : f32
+  %keep = scf.select %keep_b, %fone, %fzero : f32
+  view.store %best_e, %sv[%c0] : f32, view<[%c3]xf32>
+  view.store %keep, %sv[%c1] : f32, view<[%c3]xf32>
+  view.store %best_p, %sv[%c2] : f32, view<[%c3]xf32>
+  kernel.return
+}
+
+// ---- the rest of one ZAYA decode layer (f32, correctness first) ----
+config.decl @z.tokens : index
+config.decl @z.d : index
+config.decl @z.gqa : index
+config.decl @z.in : index
+config.decl @z.out : index
+config.decl @z.experts : index
+
+// GQA decode: out[h*D + d] = sum_t softmax_t(q[h] . k[t, h/gqa] / sqrt(D)) v[t, h/gqa, d]. workgroups(D, heads).
+// q [heads*D]; kc/vc [tokens][kv][D] (the whole cache including this token).
+kernel.def target(@zaya_gfx12_wave32) export("zaya_attn_decode_f32") @zaya_attn_decode_f32(%q: buffer, %kc: buffer, %vc: buffer, %o: buffer) {
+  %d = config.get @z.d : index
+  %h = config.get @z.heads : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%d, %h, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%q: buffer, %kc: buffer, %vc: buffer, %o: buffer) where [] {
+  %d = config.get @z.d : index
+  %heads = config.get @z.heads : index
+  %t = config.get @z.tokens : index
+  %gqa = config.get @z.gqa : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c0_offset = index.constant 0 : offset
+  %fzero = scalar.constant 0.0 : f32
+  %nbig = scalar.constant -3.0e38 : f32
+  %col = kernel.workgroup.id<x> : index
+  %hd = kernel.workgroup.id<y> : index
+  %kv = index.div %hd, %gqa : index
+  %nkv = index.div %heads, %gqa : index
+  %nq = index.mul %heads, %d : index
+  %row = index.mul %nkv, %d : index
+  %ncache = index.mul %t, %row : index
+  %qv = buffer.view %q[%c0_offset] : buffer -> view<[%nq]xf32>
+  %kcv = buffer.view %kc[%c0_offset] : buffer -> view<[%ncache]xf32>
+  %vcv = buffer.view %vc[%c0_offset] : buffer -> view<[%ncache]xf32>
+  %ov = buffer.view %o[%c0_offset] : buffer -> view<[%nq]xf32>
+  %d_i = index.cast %d : index to i32
+  %d_f = scalar.uitofp %d_i : i32 to f32
+  %sd = scalar.sqrtf %d_f : f32
+  %qb = index.mul %hd, %d : index
+  %kvb = index.mul %kv, %d : index
+  %mx = scf.for %tt = [%c0 to %t step %c1](%m = %nbig : f32) -> (f32) {
+    %tb0 = index.mul %tt, %row : index
+    %tb = index.add %tb0, %kvb : index
+    %s = scf.for %i = [%c0 to %d step %c1](%a = %fzero : f32) -> (f32) {
+      %qa = index.add %qb, %i : index
+      %ka = index.add %tb, %i : index
+      %qq = view.load %qv[%qa] : view<[%nq]xf32> -> f32
+      %kk = view.load %kcv[%ka] : view<[%ncache]xf32> -> f32
+      %a2 = scalar.fmaf %qq, %kk, %a : f32
+      scf.yield %a2 : f32
+    }
+    %ss = scalar.divf %s, %sd : f32
+    %m2 = scalar.maxnumf %m, %ss : f32
+    scf.yield %m2 : f32
+  }
+  %z, %acc = scf.for %tt = [%c0 to %t step %c1](%zz = %fzero : f32, %aa = %fzero : f32) -> (f32, f32) {
+    %tb0 = index.mul %tt, %row : index
+    %tb = index.add %tb0, %kvb : index
+    %s = scf.for %i = [%c0 to %d step %c1](%a = %fzero : f32) -> (f32) {
+      %qa = index.add %qb, %i : index
+      %ka = index.add %tb, %i : index
+      %qq = view.load %qv[%qa] : view<[%nq]xf32> -> f32
+      %kk = view.load %kcv[%ka] : view<[%ncache]xf32> -> f32
+      %a2 = scalar.fmaf %qq, %kk, %a : f32
+      scf.yield %a2 : f32
+    }
+    %ss = scalar.divf %s, %sd : f32
+    %sh = scalar.subf %ss, %mx : f32
+    %e = scalar.expf<afn> %sh : f32
+    %va = index.add %tb, %col : index
+    %vv = view.load %vcv[%va] : view<[%ncache]xf32> -> f32
+    %z2 = scalar.addf %zz, %e : f32
+    %a3 = scalar.fmaf %e, %vv, %aa : f32
+    scf.yield %z2, %a3 : f32, f32
+  }
+  %r = scalar.divf %acc, %z : f32
+  %oa = index.add %qb, %col : index
+  view.store %r, %ov[%oa] : f32, view<[%nq]xf32>
+  kernel.return
+}
+
+// y = (a + ab) * aw + (b + bb) * bw, elementwise over z.out. workgroups(out).
+kernel.def target(@zaya_gfx12_wave32) export("zaya_res_scale_f32") @zaya_res_scale_f32(%a: buffer, %ab: buffer, %aw: buffer, %b: buffer, %bb: buffer, %bw: buffer, %y: buffer) {
+  %n = config.get @z.out : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%n, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%a: buffer, %ab: buffer, %aw: buffer, %b: buffer, %bb: buffer, %bw: buffer, %y: buffer) where [] {
+  %n = config.get @z.out : index
+  %c0_offset = index.constant 0 : offset
+  %i = kernel.workgroup.id<x> : index
+  %av = buffer.view %a[%c0_offset] : buffer -> view<[%n]xf32>
+  %abv = buffer.view %ab[%c0_offset] : buffer -> view<[%n]xf32>
+  %awv = buffer.view %aw[%c0_offset] : buffer -> view<[%n]xf32>
+  %bv = buffer.view %b[%c0_offset] : buffer -> view<[%n]xf32>
+  %bbv = buffer.view %bb[%c0_offset] : buffer -> view<[%n]xf32>
+  %bwv = buffer.view %bw[%c0_offset] : buffer -> view<[%n]xf32>
+  %yv = buffer.view %y[%c0_offset] : buffer -> view<[%n]xf32>
+  %x1 = view.load %av[%i] : view<[%n]xf32> -> f32
+  %x2 = view.load %abv[%i] : view<[%n]xf32> -> f32
+  %x3 = view.load %awv[%i] : view<[%n]xf32> -> f32
+  %x4 = view.load %bv[%i] : view<[%n]xf32> -> f32
+  %x5 = view.load %bbv[%i] : view<[%n]xf32> -> f32
+  %x6 = view.load %bwv[%i] : view<[%n]xf32> -> f32
+  %s1 = scalar.addf %x1, %x2 : f32
+  %s2 = scalar.addf %x4, %x5 : f32
+  %p = scalar.mulf %s2, %x6 : f32
+  %r = scalar.fmaf %s1, %x3, %p : f32
+  view.store %r, %yv[%i] : f32, view<[%n]xf32>
+  kernel.return
+}
+
+// y[r] = sum_i w[e][r][i] x[i], e = sel[0] (an f32 index from zaya_router_f32), clamped to [0, experts-1]. workgroups(out).
+kernel.def target(@zaya_gfx12_wave32) export("zaya_expert_project_f32") @zaya_expert_project_f32(%x: buffer, %w: buffer, %sel: buffer, %y: buffer) {
+  %m = config.get @z.out : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%m, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%x: buffer, %w: buffer, %sel: buffer, %y: buffer) where [] {
+  %n0 = config.get @z.in : index
+  %n = index.assume %n0 [range(%n0, 4, 65536), multiple_of(%n0, 4)] : index
+  %m = config.get @z.out : index
+  %ne = config.get @z.experts : index
+  %c0 = index.constant 0 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c0_offset = index.constant 0 : offset
+  %fzero = scalar.constant 0.0 : f32
+  %i0 = scalar.constant 0 : i32
+  %i1 = scalar.constant 1 : i32
+  %r = kernel.workgroup.id<x> : index
+  %sv = buffer.view %sel[%c0_offset] : buffer -> view<[%c3]xf32>
+  %ef = view.load %sv[%c0] : view<[%c3]xf32> -> f32
+  %ei = scalar.fptosi %ef : f32 to i32
+  %ne_i = index.cast %ne : index to i32
+  %last = scalar.subi %ne_i, %i1 : i32
+  %elo = scalar.maxsi %ei, %i0 : i32
+  %ec = scalar.minsi %elo, %last : i32
+  %e0 = index.cast %ec : i32 to index
+  %e = index.assume %e0 [range(%e0, 0, 65536)] : index
+  %xv = buffer.view %x[%c0_offset] : buffer -> view<[%n]xf32>
+  %rowh = index.mul %e, %m : index
+  %row = index.add %rowh, %r : index
+  %we = index.mul %row, %n : index
+  %wb = index.mul %we, %c4 : index
+  %wo = index.cast %wb : index to offset
+  %wv = buffer.view %w[%wo] : buffer -> view<[%n]xf32>
+  %acc = scf.for %i = [%c0 to %n step %c4](%run = %fzero : f32) -> (f32) {
+    %xa = vector.load %xv[%i] : view<[%n]xf32> -> vector<4xf32>
+    %wa = vector.load %wv[%i] : view<[%n]xf32> -> vector<4xf32>
+    %pr = vector.mulf %xa, %wa : vector<4xf32>
+    %s4 = vector.reduce<addf> %pr, %run : vector<4xf32>, f32
+    scf.yield %s4 : f32
+  }
+  %yv = buffer.view %y[%c0_offset] : buffer -> view<[%m]xf32>
+  view.store %acc, %yv[%r] : f32, view<[%m]xf32>
+  kernel.return
+}
+
+// a[i] = silu(gu[i]) * gu[n + i], i < n = z.out (gate first, then up: checked against the fork, swapped is ~10x worse)
+kernel.def target(@zaya_gfx12_wave32) export("zaya_swiglu_packed_f32") @zaya_swiglu_packed_f32(%gu: buffer, %a: buffer) {
+  %n = config.get @z.out : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%n, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%gu: buffer, %a: buffer) where [] {
+  %n = config.get @z.out : index
+  %c2 = index.constant 2 : index
+  %c0_offset = index.constant 0 : offset
+  %i = kernel.workgroup.id<x> : index
+  %n2 = index.mul %n, %c2 : index
+  %gv = buffer.view %gu[%c0_offset] : buffer -> view<[%n2]xf32>
+  %av = buffer.view %a[%c0_offset] : buffer -> view<[%n]xf32>
+  %g = view.load %gv[%i] : view<[%n2]xf32> -> f32
+  %ui = index.add %n, %i : index
+  %u = view.load %gv[%ui] : view<[%n2]xf32> -> f32
+  %sg = scalar.logisticf<afn> %g : f32
+  %si = scalar.mulf %g, %sg : f32
+  %r = scalar.mulf %si, %u : f32
+  view.store %r, %av[%i] : f32, view<[%n]xf32>
+  kernel.return
+}
+
+// m[i] = keep * w * y[i]   (sel = [e, keep, w])
+kernel.def target(@zaya_gfx12_wave32) export("zaya_moe_finish_f32") @zaya_moe_finish_f32(%y: buffer, %sel: buffer, %m: buffer) {
+  %n = config.get @z.out : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%n, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%y: buffer, %sel: buffer, %m: buffer) where [] {
+  %n = config.get @z.out : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c0_offset = index.constant 0 : offset
+  %i = kernel.workgroup.id<x> : index
+  %sv = buffer.view %sel[%c0_offset] : buffer -> view<[%c3]xf32>
+  %kp = view.load %sv[%c1] : view<[%c3]xf32> -> f32
+  %w = view.load %sv[%c2] : view<[%c3]xf32> -> f32
+  %yv = buffer.view %y[%c0_offset] : buffer -> view<[%n]xf32>
+  %mv = buffer.view %m[%c0_offset] : buffer -> view<[%n]xf32>
+  %yy = view.load %yv[%i] : view<[%n]xf32> -> f32
+  %kw = scalar.mulf %kp, %w : f32
+  %r = scalar.mulf %kw, %yy : f32
+  view.store %r, %mv[%i] : f32, view<[%n]xf32>
+  kernel.return
+}

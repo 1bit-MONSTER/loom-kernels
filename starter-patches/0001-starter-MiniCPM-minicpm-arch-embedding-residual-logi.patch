@@ -1,0 +1,88 @@
+From 9649331a34e771e65480cf5a6a99f4d94fc46baa Mon Sep 17 00:00:00 2001
+From: bong-water-water-bong <bong-water-water-bong@1bit.gg>
+Date: Sun, 22 Nov 2026 19:34:15 -0400
+Subject: [PATCH 1/2] starter: MiniCPM (minicpm arch) -
+ embedding/residual/logit scales and longrope frequency factors
+
+inspect_gguf.py: minicpm = norm rope; embed_scale = minicpm.embedding_scale (12), residual_scale =
+minicpm.residual_scale (1.4/sqrt(L)), logit_scale = 1 / minicpm.logit_scale (llama.cpp divides);
+rope.scaling.type longrope -> rope_factors_short as rope_freq_factors (llama.cpp: short while
+n_ctx <= n_ctx_train). gen_llm.py: residual_scale multiplies the sublayer output in g_post_add_norm,
+the base every fused residual-add variant is derived from (llama.cpp granite graph f_residual_scale).
+
+engine#3321 (cl-loom). Not upstream: kept as a patch in 1bit-MONSTER/loom-kernels.
+---
+ skills/loom-port-llm/starter/gen_llm.py      |  4 +++-
+ skills/loom-port-llm/starter/inspect_gguf.py | 20 ++++++++++++++++++--
+ 2 files changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/skills/loom-port-llm/starter/gen_llm.py b/skills/loom-port-llm/starter/gen_llm.py
+index 1ea6decb..2512b93c 100644
+--- a/skills/loom-port-llm/starter/gen_llm.py
++++ b/skills/loom-port-llm/starter/gen_llm.py
+@@ -116,6 +116,7 @@ SHGATE = (MOE or {}).get("shared_gate", False)   # Qwen-style sigmoid gate on th
+ SINKS = CFG.get("attn_sinks", False)      # learned per-head softmax sink logits (attn_sinks)
+ assert not (SINKS and GATE), "attention sinks ride in the output gate's argument of the attention kernels: not both"
+ POST_NORM = CFG.get("post_norms", False)
++RESIDUAL_SCALE = CFG.get("residual_scale")  # MiniCPM/Granite: residual += scale * sublayer output (llama.cpp f_residual_scale)
+ POST_EPS = CFG.get("post_norm_eps", 1e-8)
+ EMBED_NORM = CFG.get("embed_norm", False)
+ _LS = CFG.get("logit_scale") or 1.0; _SC = CFG.get("logit_softcap") or 0.0
+@@ -1812,7 +1813,8 @@ kernel.def export("g_post_add_norm") @g_post_add_norm(%tokens: index) {{
+     %bl = index.assume %lane [range(%lane, 0, {HG - 1})] : index
+     %wp = vector.load %w_post_view[%bl, %c0] : view<{HG}x32xf32> -> vector<32xf32>
+ {"    %yn = vector.mulf %yv, %yinvs : vector<32xf32>" if POST_NORM else "    %yn = vector.addf %yv, %zero32 : vector<32xf32>"}
+-{"    %r = vector.mulf %yn, %wp : vector<32xf32>" if POST_NORM else "    %r = vector.addf %yn, %zero32 : vector<32xf32>"}
++{"    %r0 = vector.mulf %yn, %wp : vector<32xf32>" if POST_NORM else "    %r0 = vector.addf %yn, %zero32 : vector<32xf32>"}
++{f"    %rsv = vector.splatf {float(RESIDUAL_SCALE)!r} : vector<32xf32>" + chr(10) + "    %r = vector.mulf %r0, %rsv : vector<32xf32>" if RESIDUAL_SCALE else "    %r = vector.addf %r0, %zero32 : vector<32xf32>"}
+     %sum = vector.addf %xv, %r : vector<32xf32>
+     vector.store %sum, %x_view[%token, %bl, %c0] : vector<32xf32>, view<[%tokens]x{HG}x32xf32>
+     scf.yield %sum : vector<32xf32>
+diff --git a/skills/loom-port-llm/starter/inspect_gguf.py b/skills/loom-port-llm/starter/inspect_gguf.py
+index d2c3ee87..baefd2ab 100644
+--- a/skills/loom-port-llm/starter/inspect_gguf.py
++++ b/skills/loom-port-llm/starter/inspect_gguf.py
+@@ -72,7 +72,7 @@ cfg = {
+     "rope_theta": A("rope.freq_base", 10000.0),
+     # neox: rotary pairs (d, d + head_dim/2) -- qwen2/qwen3/gemma/...; norm: (2d, 2d+1) -- llama
+     # muse-glimmer: llama4-style interleaved rope
+-    "rope_type": "norm" if arch in ("llama", "mistral", "granite", "muse-glimmer") else "neox",
++    "rope_type": "norm" if arch in ("llama", "mistral", "granite", "muse-glimmer", "minicpm") else "neox",
+     "qk_norm": any(k.endswith(".attn_q_norm.weight") for k in tensors),
+     "attn_gate": "blk.0.attn_gate.weight" in tensors,
+     "post_norms": "blk.0.post_attention_norm.weight" in tensors,
+@@ -93,7 +93,7 @@ cfg = {
+ if layer_heads:
+     cfg["layer_heads"] = layer_heads[:L]
+     print(f"query heads per layer: {sorted(set(layer_heads))}")
+-if arch not in ("llama", "mistral", "granite", "qwen2", "qwen3", "qwen35", "qwen3next", "gemma3", "gemma4", "phi3",
++if arch not in ("llama", "mistral", "granite", "minicpm", "qwen2", "qwen3", "qwen35", "qwen3next", "gemma3", "gemma4", "phi3",
+                 "qwen3moe", "qwen35moe", "gpt-oss", "spark2_5", "mellum", "laguna"):
+     print(f"WARNING: arch {arch!r} is unknown to the starter: rope_type '{cfg['rope_type']}' is a guess (neox pairs d/d+D/2, "
+           "norm pairs 2d/2d+1; llama4-style models are norm). Check llama.cpp's src/models/<arch>.cpp (LLAMA_ROPE_TYPE_*) "
+@@ -134,6 +134,22 @@ if arch != "gemma4":
+     freqs = next((t.data for t in r.tensors if t.name == "rope_freqs.weight"), None)
+     if freqs is not None and any(float(f) != 1.0 for f in freqs):
+         cfg["rope_freq_factors"] = [float(f) for f in freqs]
++# MiniCPM (llama.cpp src/models/minicpm.cpp = the Granite graph): token embeddings x embedding_scale, every
++# attention / FFN output x residual_scale before its residual add, logits / logit_scale; rope type NORM.
++# Older MiniCPM GGUFs carry no keys; llama.cpp's defaults are then 12, 1.4/sqrt(n_layer) and 256/n_embd.
++# longrope (rope.scaling.type longrope): per-pair frequency factors rope_factors_short / _long, frequency / factor;
++# llama.cpp takes _short while n_ctx <= the original context (no rope.scaling.original_context_length key: n_ctx_train),
++# so the package's context must stay <= context_length for these to be the right ones.
++if arch == "minicpm":
++    import math as _m
++    cfg["embed_scale"] = float(A("embedding_scale") or 12.0)
++    cfg["residual_scale"] = float(A("residual_scale") or 1.4 / _m.sqrt(L))
++    cfg["logit_scale"] = 1.0 / float(A("logit_scale") or (256.0 / H))   # the starter multiplies; llama.cpp divides
++    if A("rope.scaling.type") == "longrope":
++        short = next((t.data for t in r.tensors if t.name == "rope_factors_short.weight"), None)
++        if short is None:
++            sys.exit("minicpm longrope: no rope_factors_short.weight")
++        cfg["rope_freq_factors"] = [float(f) for f in short]
+ # YaRN RoPE scaling (gen_llm.py yarn_constants; llama.cpp applies it whenever the GGUF says yarn: ext_factor 1, and
+ # the attention factor that leaves mscale = 1 + 0.1 ln(factor) unless rope.scaling.yarn_log_multiplier is set).
+ if A("rope.scaling.type") == "yarn" and (A("rope.scaling.factor") or 1.0) > 1.0:
+-- 
+2.53.0
+

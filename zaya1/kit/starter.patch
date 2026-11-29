@@ -1,0 +1,260 @@
+diff --git a/build.py b/build.py
+index c5a221d..694a6c8 100644
+--- a/build.py
++++ b/build.py
+@@ -141,6 +141,9 @@ if os.path.isfile((cfg.get("vision") or {}).get("mmproj") or ""):   # the image
+ sys.path.insert(0, HERE)
+ from gen_gdn import gdn_geometry  # noqa: E402
+ recurrent_bytes = gdn_geometry(cfg)["slot_bytes"] if cfg.get("recurrent_layers") else 0
++if cfg.get("zaya"):  # ZAYA1 CCA conv history + previous normed input live in the recurrent slots (private zaya kit)
++    from gen_zaya import geometry as zaya_geometry
++    recurrent_bytes += zaya_geometry(cfg)["slot_bytes"]
+ if cfg.get("shortconv_layers"):  # LFM2 short-conv history lives in the recurrent slots too (reference/lfm2moe-example)
+     from gen_sconv import sconv_geometry  # noqa: E402
+     recurrent_bytes += sconv_geometry(cfg)["slot_bytes"]
+diff --git a/gen_llm.py b/gen_llm.py
+index 2512b93..1a3cc2a 100644
+--- a/gen_llm.py
++++ b/gen_llm.py
+@@ -109,6 +109,7 @@ from flash2_rdna4 import twin_names  # noqa: E402  K -> K_rdna4 (target(@rdna4))
+ if _f16o_stack(CFG):
+     os.environ.setdefault("FLASH2_TRIM", "1")
+     os.environ.setdefault("FLASH2_B", "2")    # gemma4 E2B head_dim 512 / 8 heads per KV head: the key-split two-heads-per-wave global-layer flash twin (flash2_b2.py)
++ZAYA = CFG.get("arch") == "zaya"           # ZAYA1: CCA attention + MLP-router top-1 MoE (private kit gen_zaya.py)
+ MOE = CFG.get("moe")                      # MoE FFN (gen_moe.py: router + top-k experts, optional shared experts)
+ MOE_LAYERS = set(range(MOE["leading_dense"], CFG["layers"])) | ({MTP_LAYER} if MTP_LAYER is not None else set()) if MOE else set()
+ FS = (MOE or {}).get("shared_ffn", 0)     # shared-expert FFN width (0: none)
+@@ -5091,6 +5092,8 @@ def head_iq_body(TG, fmt, R, waves, rb, perm=False):
+ USED_MV = set()      # (fmt, K, swiglu, TG) default-row (R=16) decode matrix-vector kernels the model launches
+ USED_MV_R = set()    # (fmt, K, swiglu, R, TG) adaptive-row variants
+ NVAL = {"%nQH": QH, "%nQKV": (QH + 2 * KVH) * D, "%nH": H, "%nFF": FF, **({} if FF_UNIFORM else {f"%nFF{w}": w for w in set(FFL)}), "%nKV": KVH * D, "%nQ": QH * D, "%nQ2": 2 * QH * D, "%nFS": FS}
++if ZAYA:
++    NVAL.update({"%nRH": CFG["zaya"]["router_hidden"], "%nE1": CFG["zaya"]["experts"] + 1, "%nV1": KVH * D // 2})
+ NVAL.update({f"%nQ{h}": h * D for h in NARROW} | {f"%nQH{h}": h for h in NARROW})   # narrower layer_heads layers
+ if GDN:
+     NVAL.update({"%nC": GDN["C"], "%nVD": GDN["VD"], "%nHV": GDN["HV"]})
+@@ -5434,12 +5437,34 @@ def moe_alloc():
+ """ if SHGATE else "")
+ 
+ 
++
++def zaya_res_q8(text, i):
++    """ZAYA_RES_Q8=1: every g_zaya_res_norm launch of layer i becomes g_zaya_res_norm_q8, which also writes %h16q (the
++    int8 copy the decode matvecs read), and the row-scale blocks that follow it (its own, and layer i's start block for
++    i > 0, which follows the previous layer's) get a marker line, so quant_wiring() adds no g_quant_q8 there."""
++    import re as _re
++    if os.environ.get("ZAYA_RES_Q8", "") in ("", "0"):
++        return text
++    n0 = text.count("kernel.launch @g_zaya_res_norm[%t](")
++    text = _re.sub(r"kernel\.launch @g_zaya_res_norm\[%t\]\(([^)]*), %h\) : \[index\]\(([^)]*), buffer\)",
++                   r"kernel.launch @g_zaya_res_norm_q8[%t](\1, %h, %h16q) : [index](\2, buffer, buffer)", text)
++    assert text.count("@g_zaya_res_norm_q8[%t](") == n0 and n0 >= 1, "zaya_res_q8: res_norm launch text changed"
++    blk = "scf.if %gemm {\n    kernel.launch @g_row_scale_f16[%t](%t, %nH, %h, %s_h, %h16)"
++    mark = "scf.if %gemm {\n    // zaya: the decode-path %h16q comes from g_zaya_res_norm_q8\n    kernel.launch @g_row_scale_f16[%t](%t, %nH, %h, %s_h, %h16)"
++    parts = text.split(blk)
++    out = parts[0]
++    for k, rest in enumerate(parts[1:]):
++        first_of_layer = (k == 0 and "// ---- layer" in parts[0])
++        out += (blk if (first_of_layer and i == 0) else mark) + rest
++    return out
++
+ def moe_kernels(row_scale, gemm_fn):
+     """The MoE layers' kernels (gen_moe.py) for the formats and shapes model() used (USED_MOE)."""
+     import gen_moe as GM
+     rty = TENS[f"blk.{MOE['leading_dense']}.ffn_gate_inp.weight"]["type"]
+     a = (H, MOE["experts"], MOE["used"], MOE["gating"], MOE["norm_weights"], MOE["probs_bias"] or MOE.get("router_bias", False), rty)
+-    parts = [GM.route(*a, scale=MOE.get("scale", 1.0)), GM.route_prefill_live(*a, scale=MOE.get("scale", 1.0)), GM.row_scale_tiles(row_scale)]
++    # ZAYA routes with its own MLP router (gen_zaya g_zaya_pick): no starter route kernels
++    parts = ([] if ZAYA else [GM.route(*a, scale=MOE.get("scale", 1.0)), GM.route_prefill_live(*a, scale=MOE.get("scale", 1.0))]) + [GM.row_scale_tiles(row_scale)]
+     # gate/up activation: silu (default) or gpt-oss's clamped swiglu (cfg moe.act, alpha and limit from llama.cpp)
+     act = ("swiglu_oai", MOE.get("swiglu_alpha", 1.702), MOE.get("swiglu_limit", 7.0)) if MOE.get("act") == "swiglu_oai" else None
+     xb = dict(bias=True, act=act) if MOE.get("expert_bias") else dict(act=act) if act else {}
+@@ -6159,6 +6184,29 @@ command.def public @llm_advance() launch(%weights: buffer, %residual: buffer, %m
+         L_.append(f"  %nC = index.constant {g['C']} : index\n  %nVD = index.constant {g['VD']} : index\n  %nHV = index.constant {g['HV']} : index\n")
+     if not QK_NORM:
+         L_.append("  %no_norm = buffer.alloca<global> align(256) %row_bytes : buffer\n")
++    if ZAYA:
++        RH, E1, V1 = CFG["zaya"]["router_hidden"], CFG["zaya"]["experts"] + 1, KVH * D // 2
++        L_.append(f"""  %nRH = index.constant {RH} : index
++  %nE1 = index.constant {E1} : index
++  %nV1 = index.constant {V1} : index
++  %zq = buffer.alloca<global> align(256) %q_size : buffer
++  %zk = buffer.alloca<global> align(256) %kv_size : buffer
++  %zhp = buffer.alloca<global> align(256) %x_size : buffer
++  %zv_bytes = index.constant {V1 * 4} : offset
++  %zv_size = index.scale %t, %zv_bytes : index, offset -> offset
++  %zv1 = buffer.alloca<global> align(256) %zv_size : buffer
++  %zv2 = buffer.alloca<global> align(256) %zv_size : buffer
++  %zr_bytes = index.constant {RH * 4} : offset
++  %zr_size = index.scale %t, %zr_bytes : index, offset -> offset
++  %zr = buffer.alloca<global> align(256) %zr_size : buffer
++  %zrp = buffer.alloca<global> align(256) %zr_size : buffer
++  %zz = buffer.alloca<global> align(256) %zr_size : buffer
++  %zz1 = buffer.alloca<global> align(256) %zr_size : buffer
++  %zz2 = buffer.alloca<global> align(256) %zr_size : buffer
++  %zlg_bytes = index.constant {E1 * 4} : offset
++  %zlg_size = index.scale %t, %zlg_bytes : index, offset -> offset
++  %zlg = buffer.alloca<global> align(256) %zlg_size : buffer
++""")
+     if MOE:   # its own part: the MTP drafter programs reuse the prologue (all parts but the last), MoE layer included
+         L_.append("\n" + moe_alloc())
+     L_.append(f"""{"" if MOE else chr(10)}  kernel.launch @g_token_info[%t](%t, %spans, %metadata, %info) : [index](index, index, buffer, buffer)
+@@ -6176,12 +6224,118 @@ command.def public @llm_advance() launch(%weights: buffer, %residual: buffer, %m
+   kernel.launch @g_embed[%t](%t, %tokens{", %metadata, %info" if VISION else ""}, %embedding, %first_norm, %x, %h) : [index](index, buffer{", buffer, buffer" if VISION else ""}, view<{esize}xi8>, view<{H}xf32>, buffer, buffer)
+   %output_norm = command.parameter %weights, "output_norm.weight" : view<{H}xf32>
+ """)
++    if ZAYA:
++        L_[-1] += f"""  %zis_b = command.parameter %weights, "input_hidden_states_scale.bias" : view<{H}xf32>
++  %zis_w = command.parameter %weights, "input_hidden_states_scale.weight" : view<{H}xf32>
++  kernel.launch @g_zaya_in_scale[%t](%t, %x, %zis_b, %zis_w, %first_norm, %h) : [index](index, buffer, view<{H}xf32>, view<{H}xf32>, view<{H}xf32>, buffer)
++"""
+     gate0 = "%gate" if GATE else "%q"
+     attn_ordinal = {i: n for n, i in enumerate(j for j in range(L) if j not in RECUR)}
+     gdn_ordinal = {i: n for n, i in enumerate(sorted(RECUR))}
++    def zaya_layer_text(i, last_norm=None):
++        """ZAYA1 layer i: CCA attention (gen_zaya g_zaya_prev_h / g_zaya_cca / g_zaya_commit around the starter's
++        rope store + attention), learned residual combine, MLP router (g_zaya_r_mix / bias_gelu / pick) feeding the
++        starter's fused gate_up experts (their own router launches removed), learned residual combine."""
++        b = f"blk.{i}."
++        NQK, RH, E1 = (QH + KVH) * D, CFG["zaya"]["router_hidden"], CFG["zaya"]["experts"] + 1
++        tb = lambda n: tensor_bytes(b + n)
++        P = lambda var, n, ty=None: f'  %{var}_{i} = command.parameter %weights, "{b}{n}" : {ty or f"view<{tb(n)}xi8>"}\n'
++        fv = lambda n: f"view<{n}xf32>"
++        fm = lambda n: fmt_of(b + n)
++        T = [f"  // ---- layer {i} (zaya: CCA attention + top-1 MoE)\n  scf.if %gemm {{\n    kernel.launch @g_row_scale_f16[%t](%t, %nH, %h, %s_h, %h16) : [index](index, index, buffer, buffer, buffer)\n  }}\n",
++             f"  %layer_{i} = index.constant {i} : index\n  %sliding_{i} = scalar.constant 0 : i32\n  %rope_{i} = scalar.constant 1 : i32\n"]
++        T += [P("wq", "attn_q.weight"), P("wk", "attn_k.weight"), P("wo", "attn_output.weight"),
++              P("vp1", "cca_val_proj1.weight"), P("vp2", "cca_val_proj2.weight"),
++              P("dw", "ssm_conv1d.weight", fv(2 * NQK)), P("dwb", "ssm_conv1d.bias", fv(NQK)),
++              P("grp", "cca_conv_grp.weight", f"view<{2 * NQK * D}xf16>"), P("grpb", "cca_conv_grp.bias", fv(NQK)),
++              P("ks", "cca_k_scale.weight", fv(KVH)), P("pan", "post_attention_norm.weight", fv(H))]
++        for v, n in (("hsb", "res_scale_hs.bias"), ("hsw", "res_scale_hs.weight"), ("rsb", "res_scale_res.bias"),
++                     ("rsw", "res_scale_res.weight"), ("hmb", "res_scale_hs_mlp.bias"), ("hmw", "res_scale_hs_mlp.weight"),
++                     ("rmb", "res_scale_res_mlp.bias"), ("rmw", "res_scale_res_mlp.weight")):
++            T.append(P(v, n, fv(H)))
++        T += [P("gi", "ffn_gate_inp.weight"), P("gib", "ffn_gate_inp.bias", fv(RH)), P("fn", "ffn_norm.weight", fv(RH)),
++              P("g1", "ffn_gate.weight"), P("g1b", "ffn_gate.bias", fv(RH)), P("m2", "zaya_router_mlp2.weight"),
++              P("m2b", "zaya_router_mlp2.bias", fv(RH)), P("m4", "zaya_router_mlp4.weight"),
++              P("rbias", "zaya_router_biases.weight", fv(E1))]
++        eda = b + "zaya_router_eda.weight" in TENS
++        if eda:
++            T.append(P("eda", "zaya_router_eda.weight", fv(RH)))
++        S4 = "(index, index, index, buffer, buffer, buffer, buffer"
++        T.append("  " + lin(fm("attn_q.weight"), "%h", "%s_h", f"%wq_{i}", tb("attn_q.weight"), "%q", "%nH", "%nQ", H) + "\n")
++        T.append("  " + lin(fm("attn_k.weight"), "%h", "%s_h", f"%wk_{i}", tb("attn_k.weight"), "%k", "%nH", "%nKV", H) + "\n")
++        T.append("  " + lin_mv(fm("cca_val_proj1.weight"), "%h", f"%vp1_{i}", tb("cca_val_proj1.weight"), "%zv1", "%nV1", H) + "\n")
++        T.append(f"  kernel.launch @g_zaya_prev_h[%t](%t, %spans, %layer_{i}, %metadata, %info, %origins, %arena, %h, %zhp) : [index]{S4}, buffer, buffer)\n")
++        T.append("  " + lin_mv(fm("cca_val_proj2.weight"), "%zhp", f"%vp2_{i}", tb("cca_val_proj2.weight"), "%zv2", "%nV1", H) + "\n")
++        T.append(f"  kernel.launch @g_zaya_cca[%t](%t, %spans, %layer_{i}, %metadata, %info, %origins, %arena, %q, %k, %zv1, %zv2, %dw_{i}, %dwb_{i}, %grp_{i}, %grpb_{i}, %ks_{i}, %zq, %zk, %v) : [index]{S4}, buffer, buffer, buffer, buffer, {fv(2 * NQK)}, {fv(NQK)}, view<{2 * NQK * D}xf16>, {fv(NQK)}, {fv(KVH)}, buffer, buffer, buffer)\n")
++        T.append(f"  kernel.launch @g_zaya_commit[%spans](%t, %spans, %layer_{i}, %metadata, %origins, %arena, %q, %k, %h) : [index](index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)\n")
++        T.append(f"""  kernel.launch @g_qk_rope_store[%t](%t, %layer_{i}, %rope_{i}, %context, %pool, %zq, %zk, %v, %no_norm, %no_norm, %info, %origins, %arena) : [index](index, index, i32, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
++  scf.if %gemm {{
++    kernel.launch @g_attention_flash2[%t](%t, %layer_{i}, %sliding_{i}, %context, %pool, %zq, %zq, %info, %flash_tiles, %origins, %arena, %o) : [index](index, index, i32, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
++    kernel.launch @g16_attention_split_listed[%fallback_count](%t, %fallback_list, %layer_{i}, %sliding_{i}, %context, %pool, %zq, %info, %origins, %arena, %pacc, %pml) : [buffer](index, buffer, index, i32, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
++    kernel.launch @g16_attention_combine_listed[%fallback_count](%t, %fallback_list, %sliding_{i}, %info, %pacc, %pml, %zq, %o) : [buffer](index, buffer, i32, buffer, buffer, buffer, buffer, buffer)
++  }} else {{
++    kernel.launch @g_attention_split[%t](%t, %layer_{i}, %sliding_{i}, %context, %pool, %zq, %info, %origins, %arena, %pacc, %pml) : [index](index, index, i32, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
++    kernel.launch @g_attention_combine[%t](%t, %sliding_{i}, %info, %pacc, %pml, %zq, %o) : [index](index, i32, buffer, buffer, buffer, buffer, buffer)
++  }}
++  scf.if %gemm {{
++    kernel.launch @g_row_scale_f16[%t](%t, %nQ, %o, %s_o, %o16) : [index](index, index, buffer, buffer, buffer)
++  }}
++""")
++        T.append("  " + lin(fm("attn_output.weight"), "%o", "%s_o", f"%wo_{i}", tb("attn_output.weight"), "%y", "%nQ", "%nH", QD) + "\n")
++        RN = f"[index](index, buffer, {fv(H)}, {fv(H)}, buffer, {fv(H)}, {fv(H)}, {fv(H)}, buffer)"
++        def moe_text(i, b):
++            moe = moe_routed(i, b)
++            moe = re.sub(r"  %router_\d+ = command\.parameter[^\n]*\n", "", moe)
++            moe = re.sub(r"[ ]*kernel\.launch @g_moe_route(_tr_live)?\[[^\n]*\n", "", moe)
++            assert "g_moe_route" not in moe and "%router_" not in moe, "zaya: the expert text changed"
++            return moe
++
++        def finish(T):
++            nn = last_norm or ("%output_norm" if i == L - 1 else f"%next_norm_{i}")
++            if nn == f"%next_norm_{i}":
++                T.append(f'  %next_norm_{i} = command.parameter %weights, "blk.{i + 1}.attn_norm.weight" : {fv(H)}\n')
++            T.append(f"  kernel.launch @g_zaya_res_norm[%t](%t, %y, %hmb_{i}, %hmw_{i}, %x, %rmb_{i}, %rmw_{i}, {nn}, %h) : {RN}\n")
++            return "".join(T)
++        T.append(f"  kernel.launch @g_zaya_res_norm[%t](%t, %y, %hsb_{i}, %hsw_{i}, %x, %rsb_{i}, %rsw_{i}, %pan_{i}, %h) : {RN}\n")
++        T.append(f"  scf.if %gemm {{\n    kernel.launch @g_row_scale_f16[%t](%t, %nH, %h, %s_h, %h16) : [index](index, index, buffer, buffer, buffer)\n  }}\n")
++        T.append("  " + lin_mv(fm("ffn_gate_inp.weight"), "%h", f"%gi_{i}", tb("ffn_gate_inp.weight"), "%zr", "%nRH", H) + "\n")
++        if os.environ.get("ZAYA_ROUTER_FUSED", "0") not in ("", "0"):   # default unfused (profile: 11.7 vs 29.5+ us/layer)   # one launch per layer (gen_zaya.router_fused)
++            ra = f"(%t, %zr, %gib_{i}, " + (f"%eda_{i}, " if eda else "") + f"%zrp, %fn_{i}, %g1_{i}, %g1b_{i}, %m2_{i}, %m2b_{i}, %m4_{i}, %rbias_{i}, %ids, %wts)"
++            rt = (f"[index](index, buffer, {fv(RH)}, " + (f"{fv(RH)}, " if eda else "") + f"buffer, {fv(RH)}, view<{tb('ffn_gate.weight')}xi8>, {fv(RH)}, "
++                  f"view<{tb('zaya_router_mlp2.weight')}xi8>, {fv(RH)}, view<{tb('zaya_router_mlp4.weight')}xi8>, {fv(E1)}, buffer, buffer)")
++            T.append(f"  kernel.launch @g_zaya_router{'' if eda else '0'}[%t]{ra} : {rt}\n")
++            T.append(moe_text(i, b))
++            return finish(T)
++        if eda:
++            T.append(f"  kernel.launch @g_zaya_r_mix[%t](%t, %zr, %gib_{i}, %eda_{i}, %zrp, %fn_{i}, %zz) : [index](index, buffer, {fv(RH)}, {fv(RH)}, buffer, {fv(RH)}, buffer)\n")
++        else:
++            T.append(f"  kernel.launch @g_zaya_r_mix0[%t](%t, %zr, %gib_{i}, %zrp, %fn_{i}, %zz) : [index](index, buffer, {fv(RH)}, buffer, {fv(RH)}, buffer)\n")
++        T.append("  " + lin_mv(fm("ffn_gate.weight"), "%zz", f"%g1_{i}", tb("ffn_gate.weight"), "%zz1", "%nRH", RH) + "\n")
++        T.append(f"  kernel.launch @g_zaya_bias_gelu[%t](%t, %zz1, %g1b_{i}) : [index](index, buffer, {fv(RH)})\n")
++        T.append("  " + lin_mv(fm("zaya_router_mlp2.weight"), "%zz1", f"%m2_{i}", tb("zaya_router_mlp2.weight"), "%zz2", "%nRH", RH) + "\n")
++        T.append(f"  kernel.launch @g_zaya_bias_gelu[%t](%t, %zz2, %m2b_{i}) : [index](index, buffer, {fv(RH)})\n")
++        # 17 rows (16 experts + the skip slot): the 16-row matvecs drop row 16 (kernel test cov_g_mv_*_k256), so the
++        # one-row-per-workgroup variants
++        f4 = fm("zaya_router_mlp4.weight"); USED_MV_R.add((f4, RH, False, 1, 1)); USED_MV_R.add((f4, RH, False, 1, 4))
++        a4 = f"(%nE1, %t, %zero_i32, %zz2, %m4_{i}, %zlg) : [index, index](index, index, i32, buffer, view<{tb('zaya_router_mlp4.weight')}xi8>, buffer)"
++        T.append(f"  scf.if %single {{\n    kernel.launch @g_mv_{f4}_k{RH}_r1[%nE1, %t]{a4}\n  }} else {{\n    kernel.launch @g_mv_{f4}_k{RH}_t4_r1[%nE1, %t]{a4}\n  }}\n")
++        T.append(f"  kernel.launch @g_zaya_pick[%t](%t, %zlg, %rbias_{i}, %ids, %wts) : [index](index, buffer, {fv(E1)}, buffer, buffer)\n")
++        moe = moe_routed(i, b)
++        moe = re.sub(r"  %router_\d+ = command\.parameter[^\n]*\n", "", moe)
++        moe = re.sub(r"[ ]*kernel\.launch @g_moe_route(_tr_live)?\[[^\n]*\n", "", moe)
++        assert "g_moe_route" not in moe and "%router_" not in moe, "zaya: the expert text changed"
++        T.append(moe)
++        nn = last_norm or ("%output_norm" if i == L - 1 else f"%next_norm_{i}")
++        if nn == f"%next_norm_{i}":
++            T.append(f'  %next_norm_{i} = command.parameter %weights, "blk.{i + 1}.attn_norm.weight" : {fv(H)}\n')
++        T.append(f"  kernel.launch @g_zaya_res_norm[%t](%t, %y, %hmb_{i}, %hmw_{i}, %x, %rmb_{i}, %rmw_{i}, {nn}, %h) : {RN}\n")
++        return "".join(T)
++
+     def layer_text(i, ordinal=None, last_norm=None, kind_note=None):
+         """Text of trunk layer i (tensors blk.i.*). ordinal overrides its attention KV-plane ordinal and
+         last_norm names the norm applied to its output (default: next layer's attn_norm / output_norm)."""
++        if ZAYA:
++            return zaya_res_q8(zaya_layer_text(i, last_norm), i)
+         b = f"blk.{i}."
+         nm = lambda n: b + n + ".weight"
+         sz = lambda n: tensor_bytes(nm(n))
+@@ -6540,6 +6694,9 @@ if __name__ == "__main__":
+         parts.append(gelu_vectors(geglu_mul()) if GELU else SILU_MUL)
+     if OUT_BIAS:
+         parts.append(BIAS_ADD)
++    if ZAYA:
++        from gen_zaya import kernels as zaya_kernels
++        parts.append(zaya_kernels(CFG, with_slot=not RECUR))
+     if MOE:
+         import importlib.util
+         _spec = importlib.util.spec_from_file_location("gen_gemm_mod", os.path.join(here, "gen_gemm.py"))
+diff --git a/inspect_gguf.py b/inspect_gguf.py
+index e7cd330..4094fba 100644
+--- a/inspect_gguf.py
++++ b/inspect_gguf.py
+@@ -246,7 +246,7 @@ if arch in GATE_ACT and cfg["attn_gate"]:
+     cfg["attn_gate_act"] = GATE_ACT[arch]
+ # Hybrid models: gated delta-net (linear attention) layers carry recurrent state
+ # instead of KV (llama.cpp qwen35/qwen3next: layer i is recurrent unless (i+1) % interval == 0).
+-if A("ssm.inner_size"):
++if A("ssm.inner_size") and arch != "zaya":   # zaya: ssm.* keys describe its CCA conv, not delta-net
+     interval = A("full_attention_interval", 4)
+     cfg["recurrent_layers"] = [i for i in range(L) if (i + 1) % interval != 0]
+     cfg["gdn"] = {"conv_kernel": A("ssm.conv_kernel"), "k_heads": A("ssm.group_count"), "v_heads": A("ssm.time_step_rank"),
+@@ -382,6 +382,16 @@ if template:
+     except (chat_probe.ProbeError, ValueError, KeyError) as e:
+         print("WARNING: chat template not derivable automatically:", e)
+ fmts = sorted({v["type"] for k, v in tensors.items() if k.endswith(".weight") and len(v["shape"]) == 2})
++# ZAYA1 (Zyphra; our fork's src/models/zaya.cpp): every layer is CCA attention (conv-mixed q/k, v from the current
++# and previous normed input; per-sequence conv history in the recurrent slots) + a top-1 MoE with an MLP router, an
++# EDA term carried layer to layer and a skip slot, and learned residual combines. Kernels: the private zaya kit
++# (gen_zaya.py); the starter's GQA attention, partial NEOX RoPE and fused gate_up experts do the rest.
++if arch == "zaya":
++    cfg["post_norms"] = False
++    cfg["moe"]["ffn"] = tensors["blk.0.ffn_gate_up_exps.weight"]["shape"][1] // 2
++    cfg["moe"]["router_bias"] = False   # the ZAYA router (g_zaya_*) adds ffn_gate_inp.bias itself
++    cfg["zaya"] = {"router_hidden": tensors["blk.0.ffn_gate_inp.weight"]["shape"][1],
++                   "experts": cfg["moe"]["experts"], "skip_slot": True}
+ print(f"{cfg['name']}: arch={arch} L={L} H={H} heads={heads}/{cfg['kv_heads']} d={head_dim} ffn={cfg['ffn']} vocab={vocab} formats={fmts}")
+ unsupported = [f for f in fmts if f not in formats.DECODES]   # what gen_llm.py decodes (formats.py)
+ if unsupported:

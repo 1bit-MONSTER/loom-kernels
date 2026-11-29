@@ -1,0 +1,29 @@
+loom-kernels
+Copyright 2026 bong-water-water-bong
+
+Licensed under the Apache License, Version 2.0 (see LICENSE). Every file carries the full notice in its own header,
+except data files (*.json, *.jsonl, *.npy fixtures) and the patch files starter-patches/*.patch,
+glm-deepseek2/kit/starter.patch and zaya1/kit/starter.patch (which `git am` / `git apply` must read unchanged;
+this NOTICE and starter-patches/README.md carry the notice for them).
+
+Our Loom kernels, matchers, generators, references (oracles) and gate scripts for the 1bit engine's GPU route.
+
+Third-party material
+--------------------
+
+- starter-patches/*.patch, glm-deepseek2/kit/starter.patch, zaya1/kit/starter.patch: our changes to
+  loom-fun/loom-skills' port starter (build.py, gen_llm.py, ...), as patches against loom-skills commit 618f89e1.
+  The diff context lines are loom-skills' own code: MIT License, Copyright (c) 2026 Loom Fun contributors
+  (https://github.com/loom-fun/loom-skills). The full MIT text, verbatim from loom-skills' LICENSE:
+  LICENSES/MIT-loom-skills.txt.
+
+- inkling2/gen_mxfp8_prefill.py, gen_nvfp4_dense.py, gen_nvfp4_gemm.py (and the .loom programs they emit): derived
+  from the Loom programs of the loom-fun Inkling-2-Mini card (https://huggingface.co/loom-fun/unsloth-Inkling-2-Mini-loom),
+  Apache License 2.0 (the card's declared license; the same license as this repository, see LICENSE), the loom-fun
+  authors. The NVFP4 / MXFP8 kernel bodies are our own.
+
+- Programs written for AMD's hrx-loom SDK (the Loom IR, loom-serve, loom-fetch) use its interfaces; no SDK code is
+  included here. GGUF checkpoints and the loom-fun cards are referenced, not redistributed.
+
+Reference only (no code copied): the published method papers cited in actsparse/RESULT.md (TEAL, arXiv 2408.14690;
+CATS; R-Sparse) and QuaRot (Hadamard rotation).
