@@ -1,0 +1,54 @@
+# CodeQL for the public kernel repository.
+#
+# The code here is Python that drives loom-serve / hrx-loom and the kernel family patches, so
+# nothing is compiled and the analysis is buildless (`build-mode: none`) -- no ROCm toolchain on
+# the runner. Every action is pinned to a commit (GitHub's lockdown guidance for third-party
+# actions) and the token is read-only except for the one permission the job genuinely needs:
+# `security-events: write`, to upload the SARIF it produces to code scanning. Code scanning is
+# free on public repositories.
+name: codeql
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]  # `edited` catches a PR retargeted to main
+  schedule:
+    - cron: "13 3 * * 2"  # weekly, Tue 03:13 UTC
+
+permissions:
+  contents: read  # lockdown: the token is read-only by default
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      security-events: write  # the only write in this workflow: SARIF upload
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: python
+            build-mode: none  # scripts, no compile step
+          - language: actions  # this workflow is the repository's first; analyse the surface
+            build-mode: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false  # lockdown: leave no token in .git/config
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
+        with:
+          category: "/language:${{ matrix.language }}"
