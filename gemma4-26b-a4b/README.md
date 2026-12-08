@@ -36,7 +36,8 @@ of the block scale is a **minimum that is added**, not a `dmin` that is subtract
     mla_head_project_q5_1_f32(x, w, y)          y[h*YS + r] = sum_i w[(h*M + r)*N + i] * x[h*XS + i]
     mla_expert_project_q5_1_f32(x, w, ids, y)   the same with the matrix chosen by ids[slot] out of @mla.experts
 
-Config: `@mla.in` (N, a multiple of 256), `@mla.out` (M), `@mla.heads`, `@mla.x_stride`, `@mla.y_stride`,
+Config: `@mla.in` (N, a whole number of 32-value blocks -- a multiple of 32; 704, the width of Gemma-4's
+`ffn_down_exps`, is 22 of them), `@mla.out` (M), `@mla.heads`, `@mla.x_stride`, `@mla.y_stride`,
 `@mla.experts`. Gate/up take `x_stride 0` (one token, one slot per workgroup), down takes
 `x_stride = the ffn width`. One workgroup per (row, matrix), serial over the row: correctness first, the
 same choice `glm-deepseek2` made.
@@ -54,14 +55,23 @@ The device test builds its weights with **gguf-py's own Q5_1 quantizer** and com
 `dequantize` in f64, so the kernel is checked against the reference implementation of the format rather
 than against a fixture written from the same reading of it. It covers a plain matrix, the routed-expert
 gather with both strides and clamped bad ids, and the arithmetic edges (`d = 0` so every value is `m`,
-`m = 0`, codes 0 and 31). Pass a checkpoint and every 2-D Q5_1 tensor in it is checked on its real bytes.
+`m = 0`, codes 0 and 31), and `in = 704` -- the width this kernel exists for -- through both the head and the
+routed-expert kernel. Pass a checkpoint and every 2-D Q5_1 tensor in it is checked on its real bytes; that
+mode only works for tensors whose row width is a whole number of 32-value blocks, which is the same bound
+as above.
 
 **Gate status.** The CPU reference is bit-exact against gguf-py (`q5_1_oracle.py`), the kernels compile
 offline for gfx1201, and `test_q5_1.py` passes on a GPU:
 
 | device | rows | worst rel |
 |---|---|---|
-| gfx1201 (ryzen, 9070 XT) | 4/4: head 512->12, the d/m/codes edges, experts x_stride 0, experts x_stride = n | 2.2e-6 |
+| gfx1201 (ryzen, 9070 XT) | 7/7: head 512->12, head 704->8, the d/m/codes edges, experts 256 x_stride 0 and = n, experts 704 x_stride 0 and = n | 5.4e-6 |
+| gfx1201, real bytes | `blk.0.ffn_down_exps.weight` of `UD-Q4_K_M`, 8 rows x 704 (22 blocks), fetched from the file at 843270432 | 2.6e-6 |
+
+The first version of this kernel stepped rows by 256-value superblocks (`supers = n / 256`), so `in = 704`
+re-strided the weight view and read the wrong offsets: it ran to completion and returned rel 1.2 against
+the checkpoint's own bytes. The loop is now one 32-value block at a time, so any whole number of blocks
+works, and `in = 704` is a case in the suite as well as in the table above.
 
 The first run of the expert case failed at rel 2.7 with the kernel right and the *test* wrong: x_stride 0
 means every slot reads the same row, so the reference has to multiply one row by each expert, not one row

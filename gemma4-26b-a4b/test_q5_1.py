@@ -105,6 +105,18 @@ def main():
                {"mla.in": n, "mla.out": m, "mla.heads": 1, "mla.x_stride": n, "mla.y_stride": m},
                [x, raw, np.zeros(m)], 2)
 
+    # 1b. the shape that made this kernel necessary at all: Gemma-4-26B-A4B's ffn_down_exps is
+    #     [704, 2816, 128] -- in = 704 = 22 Q5_1 blocks, which is NOT a multiple of 256. The first version
+    #     of this kernel re-strided rows by 256-value superblocks, so it ran and read the wrong offsets
+    #     (review measured rel 1.21 on the checkpoint's own bytes); this row is the guard against that.
+    n704, m704 = 704, 2816
+    raw704, _ = quantized(8, n704, 3838)
+    wd704 = O.dequant(raw704).reshape(8, n704)
+    x704 = np.random.default_rng(4).standard_normal(n704).astype(np.float32)
+    ok &= case(loom_run, work, "head 704->8 (gemma4 down_exps)", raw704, wd704 @ x704.astype(np.float64),
+               {"mla.in": n704, "mla.out": 8, "mla.heads": 1, "mla.x_stride": n704, "mla.y_stride": 8},
+               [x704, raw704, np.zeros(8)], 2)
+
     # 2. edge blocks: d = 0 (every value is m), codes 31, m = 0
     e_n, e_m = 256, 4
     blocks = []
@@ -143,6 +155,20 @@ def main():
         ok &= case(loom_run, work, f"experts {label}", raw3, want,
                    {"mla.in": n2, "mla.out": m2, "mla.heads": K, "mla.x_stride": xs, "mla.y_stride": m2,
                     "mla.experts": E}, [xx, raw3, ids, np.zeros((K, m2))], 3,
+                   kernel="mla_expert_project_q5_1_f32")
+
+    # 3b. the same real width through the gather: 704 values, 22 blocks, both strides
+    n7, m7, E7, K7 = 704, 8, 4, 3
+    raw7, _ = quantized(E7 * m7, n7, 3839)
+    wd7 = O.dequant(raw7).reshape(E7, m7, n7)
+    ids7 = np.array([2, 0, E7 - 1], dtype=np.int32)
+    rows7 = np.random.default_rng(5).standard_normal((K7, n7)).astype(np.float32)
+    for xs, label in ((0, "xs=0"), (n7, "xs=n")):
+        xx7 = rows7[0] if xs == 0 else rows7
+        want7 = np.einsum("kmn,kn->km", wd7[ids7], np.broadcast_to(xx7, (K7, n7)).astype(np.float64))
+        ok &= case(loom_run, work, f"experts 704 in {label}", raw7, want7,
+                   {"mla.in": n7, "mla.out": m7, "mla.heads": K7, "mla.x_stride": xs, "mla.y_stride": m7,
+                    "mla.experts": E7}, [xx7, raw7, ids7, np.zeros((K7, m7))], 3,
                    kernel="mla_expert_project_q5_1_f32")
 
     # 4. a checkpoint's own Q5_1 bytes, if one was named
