@@ -51,7 +51,7 @@ def layout(f):
     return np.array(offsets,dtype=np.uintp)
 
 os.chdir(here)
-with open('ggml-model-i2_s.gguf','rb') as src:
+with open(os.environ.get('ONEBIT_WORKER_MODEL','ggml-model-i2_s.gguf'),'rb') as src:
     f=mmap.mmap(src.fileno(),0,access=mmap.ACCESS_READ)
 offsets=layout(f)
 data=np.frombuffer(f,dtype='u1')
@@ -59,18 +59,19 @@ if hashlib.sha256((here/"tokenizer.json").read_bytes()).hexdigest() != "e134af98
     raise ValueError("Expected Microsoft 2B4T BF16 tokenizer.json")
 tokenizer=Tokenizer.from_file('tokenizer.json')
 decode=ct.CDLL('./decoder.so').decode
-decode.argtypes=[ct.c_void_p,ct.c_size_t,ct.c_void_p,ct.c_void_p,ct.c_int,ct.c_int,ct.POINTER(ct.c_double),ct.POINTER(ct.c_int)]
+decode.argtypes=[ct.c_void_p,ct.c_size_t,ct.c_void_p,ct.c_void_p,ct.c_int,ct.c_int,ct.POINTER(ct.c_double),ct.POINTER(ct.c_int),ct.c_void_p]
 def generate(prompt,limit=32):
     return generate_ids(tokenizer.encode('User: '+prompt.strip()+'<|eot_id|>Assistant: ').ids,limit)
 
-def generate_ids(ids,limit,reuse=None):
+def generate_ids(ids,limit,reuse=None,emit=None):
     n=len(ids)
     if not 1 <= n <= 511 or not 1 <= limit <= 512-n:
         raise ValueError('512 token total limit')
     tokens=np.zeros(512,'i')
     tokens[:n]=ids
     seconds=ct.c_double()
-    end=decode(data.ctypes.data,len(f),offsets.ctypes.data,tokens.ctypes.data,n,limit,ct.byref(seconds),None if reuse is None else ct.byref(reuse))
+    callback=ct.CFUNCTYPE(ct.c_int,ct.c_int)(emit) if emit else None
+    end=decode(data.ctypes.data,len(f),offsets.ctypes.data,tokens.ctypes.data,n,limit,ct.byref(seconds),None if reuse is None else ct.byref(reuse),callback)
     if end<=n:
         raise RuntimeError('decoder rejected input')
     ids=tokens[n:end].tolist()
