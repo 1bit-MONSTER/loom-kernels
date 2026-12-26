@@ -16,6 +16,8 @@ limitations under the License.
 -->
 # loom-kernels
 
+[BitNet 2B4T on Strix Halo](bitnet-i2s/README.md) runs the official I2_S checkpoint with 11 Loom GPU kernels.
+
 Our own Loom work for the 1bit engine's GPU route (owner 11-21/11-22: the GPU route is pure Loom, and every
 model gets the full Loom treatment, engine#3156). The public engine routes models to loom-serve with cards
 (config/loom-routes.json, config/loom-cards.json); this repository holds **our** Loom source:
