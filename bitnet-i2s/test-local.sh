@@ -15,7 +15,7 @@
 # limitations under the License.
 set -eu
 cd "$(dirname "$0")"
-python3 serve.py &
+python3 serve.py -m ggml-model-i2_s.gguf --alias user.BitNet --ctx-size 512 --port 18746 &
 pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null || true' EXIT
 for _ in {1..60}; do

@@ -54,7 +54,7 @@ float *alloc(size_t n){
     OK(hipMalloc(&p,n*sizeof(float)));
     return p;
 }
-extern "C" int decode(const char *file,size_t bytes,size_t *offsets,int *tokens,int count,int limit,double *seconds,int *reuse){
+extern "C" int decode(const char *file,size_t bytes,size_t *offsets,int *tokens,int count,int limit,double *seconds,int *reuse,int (*emit)(int)){
     if(count<1||count>=C||limit<1||limit>C-count)return -1;
     for(int i=0;i<count;i++)if(tokens[i]<0||tokens[i]>=V)return -1;
     static auto data=[&](){
@@ -149,6 +149,7 @@ extern "C" int decode(const char *file,size_t bytes,size_t *offsets,int *tokens,
         OK(hipMemcpy(&id,ids+126,sizeof(int),hipMemcpyDeviceToHost));
         if(id<0||id>=V)return -1;
         tokens[pos+1]=id;
+        if(emit && !emit(id))return -1;
         auto now=std::chrono::steady_clock::now();
         if(pos+1==count)start=now;
         *seconds=std::chrono::duration<double>(now-start).count();

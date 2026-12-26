@@ -19,8 +19,8 @@ def call(path,body=None):
         return json.load(r)
 print(call('/health'),call('/v1/models'))
 route='/v1/chat/completions'
-q=dict(model='bitnet-i2s-loom',messages=[dict(role='user',content='What is the capital of Japan?')])
-for args in [dict(temperature=1),dict(stream=True),dict(max_tokens=512)]:
+q=dict(model='user.BitNet',messages=[dict(role='user',content='What is the capital of Japan?')])
+for args in [dict(temperature=1),dict(stream="invalid"),dict(max_tokens=512)]:
     try:call(route,{**q,**args})
     except urllib.error.HTTPError as e:assert e.code==400
     else: raise ValueError('invalid request accepted')
@@ -38,7 +38,7 @@ import time
 from statistics import median
 def ask(messages,cache,limit=1):
     then=time.monotonic()
-    r=call(route,dict(model='bitnet-i2s-loom',messages=messages,max_tokens=limit,cache_prompt=cache))
+    r=call(route,dict(model='user.BitNet',messages=messages,max_tokens=limit,cache_prompt=cache))
     elapsed=1000*(time.monotonic()-then)
     return r['choices'][0]['message'],r['timings']['cached_tokens'],elapsed,r['usage']['prompt_tokens']
 
@@ -61,3 +61,13 @@ cached=ask(follow,True,16)
 fresh=ask(follow,False,16)
 assert cached[1]>0 and fresh[1]==0 and cached[0]==fresh[0]
 print('follow-up',cached)
+request=dict(model='user.BitNet',messages=[dict(role='user',content='What is the capital of Japan?')],stream=True)
+assert call('/v1/models')['data'][0]['id']==request['model']
+with urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:18746'+route,json.dumps(request).encode(),{'Content-Type':'application/json'}),timeout=30) as response:
+    assert response.headers.get_content_type()=='text/event-stream'
+    events=[line.strip()[6:] for line in response if line.startswith(b'data: ')]
+assert events.pop()==b'[DONE]'
+chunks=[json.loads(event) for event in events]
+assert all(chunk['model']==request['model'] for chunk in chunks)
+assert chunks[-1]['choices'][0]['finish_reason']=='stop'
+assert ''.join(chunk['choices'][0]['delta'].get('content','') for chunk in chunks)==result['choices'][0]['message']['content']
